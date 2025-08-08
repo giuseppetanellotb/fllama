@@ -1,59 +1,80 @@
-#!/bin/bash
-# Note: Not using set -e because build-xcframework.sh may fail at packaging step
-# but still successfully build the libraries we need
+#!/usr/bin/env bash
+set -euo pipefail
 
-echo "🔨 Building llama.cpp for iOS..."
+# --- Resolve paths ---
+# Where this script lives (ios/)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+LLAMA_DIR="${SCRIPT_DIR}/llama.cpp"
+LIBS_DIR="${SCRIPT_DIR}/libs"
+SIM_DIR="${LIBS_DIR}/simulator"
+DEV_DIR="${LIBS_DIR}/device"
 
-# Check if libraries already exist
-if [ -d "libs" ] && [ "$(ls -A libs 2>/dev/null)" ]; then
-    echo "✅ Libraries already exist, skipping build"
-    exit 0
+# --- Config ---
+IOS_MIN_VER="14.0"
+ARCH="arm64"
+
+# --- Helpers ---
+log() { echo -e "[$(basename "$0")] $*"; }
+ensure_dir() { mkdir -p "$1"; }
+
+# --- Ensure llama.cpp sources exist (git submodule often missing in Flutter git deps) ---
+if [[ ! -d "${LLAMA_DIR}" ]]; then
+  log "llama.cpp not found; cloning into ${LLAMA_DIR}"
+  git clone --depth 1 https://github.com/ggerganov/llama.cpp.git "${LLAMA_DIR}"
 fi
 
-# Build libraries using the XCFramework script
-if [ ! -d "llama.cpp/build-apple/llama.xcframework" ]; then
-    echo "📦 Building iOS libraries (this may take a few minutes)..."
-    # Use the bundled build-xcframework.sh script
-    cd llama.cpp
-    bash ../build-xcframework.sh
-    cd ..
-else
-    echo "✅ XCFramework already exists"
-fi
+# --- Build function (sim or device) ---
+build_one() {
+  local sdk="$1"        # iphonesimulator | iphoneos
+  local out="$2"        # build-sim | build-dev
+  log "Configuring CMake for ${sdk} -> ${out}"
+  cmake -S "${LLAMA_DIR}" -B "${SCRIPT_DIR}/${out}" -G Xcode \
+    -DGGML_METAL=ON \
+    -DGGML_ACCELERATE=ON \
+    -DLLAMA_CURL=OFF \            # disable CURL on iOS
+    -DCMAKE_C_STANDARD=11 \       # be explicit
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_MIN_VER}" \
+    -DCMAKE_OSX_ARCHITECTURES="${ARCH}" \
+    -DCMAKE_OSX_SYSROOT="${sdk}"
 
-# Extract iOS libraries for both device and simulator
-echo "📍 Extracting iOS libraries for device and simulator..."
-mkdir -p libs/device
-mkdir -p libs/simulator
+  log "Building ${out} (Release)"
+  cmake --build "${SCRIPT_DIR}/${out}" --config Release
+}
 
-# Copy device libraries
-if [ -d "llama.cpp/build-ios-device" ]; then
-    echo "Copying device libraries..."
-    find llama.cpp/build-ios-device -name "*.a" -path "*/Release*" ! -path "*/build/*" -exec cp {} libs/device/ \;
-else
-    echo "❌ iOS device build directory not found!"
-    exit 1
-fi
+# --- Copy all produced static libs into libs/{simulator,device} ---
+copy_libs() {
+  local build_dir="$1"
+  local dest_dir="$2"
+  ensure_dir "${dest_dir}"
 
-# Copy simulator libraries
-if [ -d "llama.cpp/build-ios-sim" ]; then
-    echo "Copying simulator libraries..."
-    find llama.cpp/build-ios-sim -name "*.a" -path "*/Release*" ! -path "*/build/*" -exec cp {} libs/simulator/ \;
-else
-    echo "❌ iOS simulator build directory not found!"
-    exit 1
-fi
+  # Collect *.a from common Xcode build locations
+  find "${build_dir}" -type f -name "*.a" -print -exec cp {} "${dest_dir}/" \;
 
-# Check if we got the required libraries for both targets
-for target in device simulator; do
-    if [ ! -f "libs/$target/libllama.a" ] || [ ! -f "libs/$target/libggml.a" ] || [ ! -f "libs/$target/libcommon.a" ]; then
-        echo "❌ Missing required libraries for $target!"
-        echo "Found in libs/$target/:"
-        ls -la libs/$target/
-        exit 1
+  # Ensure libcommon.a exists (the pod links with -lcommon)
+  if ! ls "${dest_dir}/libcommon.a" >/dev/null 2>&1; then
+    local any_common
+    any_common="$(ls "${dest_dir}/"libcommon*.a 2>/dev/null | head -n1 || true)"
+    if [[ -n "${any_common}" ]]; then
+      cp "${any_common}" "${dest_dir}/libcommon.a"
     fi
-done
+  fi
+}
 
-echo "✅ llama.cpp build complete!"
-echo "📊 Generated libraries:"
-ls -lah libs/
+log "🔨 Building llama.cpp for iOS…"
+ensure_dir "${SIM_DIR}"
+ensure_dir "${DEV_DIR}"
+
+# Build simulator and device
+build_one "iphonesimulator" "build-sim"
+build_one "iphoneos"       "build-dev"
+
+# Copy artifacts where CocoaPods expects them
+log "📦 Copying static libraries to ${SIM_DIR} and ${DEV_DIR}"
+copy_libs "${SCRIPT_DIR}/build-sim" "${SIM_DIR}"
+copy_libs "${SCRIPT_DIR}/build-dev" "${DEV_DIR}"
+
+# Summary
+log "✅ Done. Contents:"
+log "  - ${SIM_DIR}: $(ls -1 "${SIM_DIR}" | wc -l) files"
+log "  - ${DEV_DIR}: $(ls -1 "${DEV_DIR}" | wc -l) files"
